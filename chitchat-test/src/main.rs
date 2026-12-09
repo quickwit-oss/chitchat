@@ -2,13 +2,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use chitchat::transport::UdpTransport;
+use anyhow::Context;
+use async_trait::async_trait;
+use chitchat::transport::{Socket, Transport, UdpSocket};
 use chitchat::{
     Chitchat, ChitchatConfig, ChitchatId, FailureDetectorConfig, ProtocolVersion, spawn_chitchat,
 };
 use chitchat_test::{ApiResponse, SetKeyValueResponse};
 use cool_id_generator::Size;
-use poem::listener::TcpListener;
+use poem::listener::{Listener, TcpListener};
 use poem::{Route, Server};
 use poem_openapi::param::Query;
 use poem_openapi::payload::{Json, PlainText};
@@ -83,6 +85,25 @@ struct Opt {
     interval: u64,
 }
 
+/// A transport that hands out the gossip socket bound by `main`.
+///
+/// Binding the socket before starting chitchat makes the port the OS picked
+/// for `--listen_addr 127.0.0.1:0` known here, so that it can be advertised
+/// to peers and printed for the test that started this process.
+struct PreboundTransport(Mutex<Option<UdpSocket>>);
+
+#[async_trait]
+impl Transport for PreboundTransport {
+    async fn open(&self, _listen_addr: SocketAddr) -> anyhow::Result<Box<dyn Socket>> {
+        self.0
+            .lock()
+            .await
+            .take()
+            .context("the gossip socket has already been handed out")
+            .map(|socket| Box::new(socket) as Box<dyn Socket>)
+    }
+}
+
 fn generate_server_id(public_addr: SocketAddr) -> String {
     let cool_id = cool_id_generator::get_id(Size::Medium);
     format!("server:{public_addr}-{cool_id}")
@@ -92,7 +113,9 @@ fn generate_server_id(public_addr: SocketAddr) -> String {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let opt = Opt::from_args();
-    let public_addr = opt.public_addr.unwrap_or(opt.listen_addr);
+    let gossip_socket = UdpSocket::open(opt.listen_addr).await?;
+    let listen_addr = gossip_socket.local_addr()?;
+    let public_addr = opt.public_addr.unwrap_or(listen_addr);
     let node_id = opt
         .node_id
         .unwrap_or_else(|| generate_server_id(public_addr));
@@ -106,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
         extra_cluster_ids: Default::default(),
         chitchat_id,
         gossip_interval: Duration::from_millis(opt.interval),
-        listen_addr: opt.listen_addr,
+        listen_addr,
         seed_nodes: opt.seeds.clone(),
         failure_detector_config: FailureDetectorConfig {
             dead_node_grace_period: Duration::from_secs(10),
@@ -117,15 +140,17 @@ async fn main() -> anyhow::Result<()> {
         extra_liveness_predicate: None,
         protocol_version: ProtocolVersion::V1,
     };
-    let chitchat_handler = spawn_chitchat(config, Vec::new(), &UdpTransport).await?;
+    let transport = PreboundTransport(Mutex::new(Some(gossip_socket)));
+    let chitchat_handler = spawn_chitchat(config, Vec::new(), &transport).await?;
     let chitchat = chitchat_handler.chitchat();
     let api = Api { chitchat };
-    let api_service = OpenApiService::new(api, "Hello World", "1.0")
-        .server(format!("http://{}/", opt.listen_addr));
+    let api_service =
+        OpenApiService::new(api, "Hello World", "1.0").server(format!("http://{listen_addr}/"));
     let docs = api_service.swagger_ui();
     let app = Route::new().nest("/", api_service).nest("/docs", docs);
-    Server::new(TcpListener::bind(&opt.listen_addr))
-        .run(app)
-        .await?;
+    let acceptor = TcpListener::bind(listen_addr).into_acceptor().await?;
+    // Both sockets are bound at this point, so the address can be relied upon.
+    println!("READY {listen_addr}");
+    Server::new_with_acceptor(acceptor).run(app).await?;
     Ok(())
 }

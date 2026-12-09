@@ -1,3 +1,5 @@
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::{env, io};
@@ -35,4 +37,50 @@ pub fn spawn_command(arguments: &str) -> io::Result<Child> {
         .args(arguments.split_whitespace())
         .stdout(Stdio::piped())
         .spawn()
+}
+
+/// A `chitchat-test` process listening on a port the OS picked, killed when dropped.
+pub struct TestNode {
+    child: Child,
+    /// The address the node listens on, for gossip and for its API.
+    pub listen_addr: SocketAddr,
+}
+
+impl TestNode {
+    /// The base URL of the node's API.
+    pub fn api_url(&self) -> String {
+        format!("http://{}", self.listen_addr)
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// Starts a `chitchat-test` node on a port the OS picks, and waits until it is listening.
+///
+/// The node writes `READY <listen address>` to stdout once its gossip and API
+/// sockets are bound. `arguments` must not set `--listen_addr`.
+pub fn spawn_node(arguments: &str) -> io::Result<TestNode> {
+    let mut child = spawn_command(&format!("{arguments} --listen_addr 127.0.0.1:0"))?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut lines = BufReader::new(stdout).lines();
+    let listen_addr = loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            // Reading fails with "Broken pipe" when the process has exited.
+            result => {
+                return Err(io::Error::other(format!(
+                    "chitchat-test exited before reporting its address ({result:?})"
+                )));
+            }
+        };
+        match line.strip_prefix("READY ") {
+            Some(addr) => break addr.parse().expect("valid socket address"),
+            None => continue,
+        }
+    };
+    Ok(TestNode { child, listen_addr })
 }
